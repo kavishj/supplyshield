@@ -1,7 +1,7 @@
 # SupplyShield
 
 > **Real-Time Geopolitical Supply Chain Risk Intelligence**
-> A Level 3 Collaborative Multi-Agent System that delivers a complete supplier risk verdict in under 10 seconds.
+> Multi-agent supplier screening with reproducible risk scores, cited news assessments, and reviewed mitigation plans.
 
 [![Python](https://img.shields.io/badge/Python-3.11-blue?logo=python)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.135-green?logo=fastapi)](https://fastapi.tiangolo.com)
@@ -28,33 +28,23 @@ SupplyShield turns supply chain risk from a quarterly, reactive process into **r
 
 ## Architecture
 
-SupplyShield is a microservice platform composed of **7 independently deployable services**:
+The React frontend sends screening requests through the FastAPI backend-for-frontend. The orchestrator starts RiskCalc, news analysis, and compliance screening concurrently. The Procurement Gate applies policy to their results. The Summarizer can turn those results into an executive brief.
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  Frontend — React 18 + Vite + Tailwind (nginx, Port 80)      │
-│  Neumorphic UI · Recharts · Zustand · React Router           │
-└────────────────────────┬─────────────────────────────────────┘
-                         │  /api  (nginx proxy)
-┌────────────────────────▼─────────────────────────────────────┐
-│  BFF — FastAPI  (Port 8006)                                  │
-│  JWT + TOTP 2FA · Supplier CRUD · PDF · Excel upload         │
-└────────────────────────┬─────────────────────────────────────┘
-                         │
-┌────────────────────────▼─────────────────────────────────────┐
-│  Orchestrator — FastAPI  (Port 8000)                         │
-│  Agent coordination · Trend detection · Audit persistence    │
-└──────┬──────────┬──────────┬──────────┬───────────┬──────────┘
-       │          │          │          │           │
-       ▼          ▼          ▼          ▼           ▼
-  GeoIntel   RiskCalc    Gate      Summarizer  Recommender
-  (8001)     (8002)      (8003)    (8004)      (8005)
-  OFAC SDN   13-factor   Procure-  Groq exec   Web search
-  News API   det. score  ment gate brief       + Groq recs
-  50% Rule
+```mermaid
+flowchart TD
+    O[Orchestrator] --> R[RiskCalc]
+    O --> N[News Analysis Agent]
+    O --> C[Compliance screening]
+    R --> G[Procurement Gate]
+    N --> G
+    C --> G
+    G --> M[Mitigation Planner]
+    G --> A[Alternative Supplier Agent]
+    M --> V[Recommendation Reviewer]
+    A --> V
 ```
 
-**Data persistence:** SQLite database and SDN CSV shared via a named Docker volume across BFF and Orchestrator.
+The News Analysis Agent runs in GeoIntel. The two recommendation specialists and reviewer run in Recommender. The BFF and orchestrator share the SQLite database through a named Docker volume.
 
 ---
 
@@ -64,37 +54,41 @@ SupplyShield is a microservice platform composed of **7 independently deployable
 - Fuzzy-matches every supplier against the **OFAC Specially Designated Nationals (SDN) list** using RapidFuzz `token_set_ratio` (≥85% similarity threshold)
 - SDN list **auto-downloads from the US Treasury** on startup and refreshes every 7 days; force-refresh via `POST /refresh-sdn`
 - Implements the **OFAC 50% Rule**: uses live web search + Groq LLM to extract corporate ownership structure — if OFAC-linked parties cumulatively own ≥50%, the supplier is automatically `BLOCKED`
-- Compliance override is absolute: sanctioned suppliers always score ≥ 0.90 regardless of all other factors
+- The Procurement Gate gives sanctions blocks precedence over the structured risk score and news assessment.
 
-### Adaptive 13-Factor Risk Scoring
-The RiskCalc agent automatically selects the correct model based on available data:
+### Deterministic Supplier Risk
 
-| Model | Factors | Triggered When |
+RiskCalc selects a weight set from the available structured supplier data.
+
+| Model | Factors | Triggered when |
 |---|---|---|
-| **Standard** (4-factor) | Geography, News, Single-source, Lead time | Unknown / untracked supplier |
-| **Onboarded** (7-factor) | + Financial health, On-time delivery, Contract expiry | Supplier record has extended fields |
-| **Expanded** (13-factor) | + Fill rate, Lead-time variability, Audit pass rate, Improvement index, Cyber posture, Disruption frequency | Supplier has full performance KPIs |
+| **Standard** (3 factors) | Geography, single-source exposure, lead time | Basic supplier record |
+| **Onboarded** (up to 6) | Adds financial health, on-time delivery, and contract expiry | At least one extended field is available |
+| **Expanded** (up to 12) | Adds fill rate, lead-time variability, audit pass rate, improvement index, cyber posture, and disruption frequency | At least one expanded field is available |
 
-All scoring is **deterministic** — no LLM involved in the math. Custom weight overrides are supported and automatically renormalized.
+RiskCalc returns the components and normalized weights used in the score.
 
-### AI-Powered Intelligence (Three Purposeful Uses)
+### News-Based Risk
 
-| Agent | What AI Does | Why Not a Simpler Tool |
-|---|---|---|
-| **GeoIntel** | Extracts `{shareholder, ownership_%}` pairs from unstructured web snippets to enforce the OFAC 50% Rule | No structured API provides corporate ownership data; requires natural language understanding |
-| **Summarizer** | Generates a 200-word tone-calibrated executive brief (urgent for SANCTIONED, measured for MEDIUM) | Template systems can't adapt language to context; boards need communication artifacts, not JSON |
-| **Recommender** | Runs 4 parallel web searches → extracts named alternative suppliers → generates industry-specific certifications + USD-quantified safety stock recommendations | Generic advice ("diversify suppliers") is worthless; only LLM can synthesize live search context into specific, actionable guidance |
+The News Analysis Agent reviews supplied article excerpts or articles returned by NewsAPI. It checks that the coverage concerns the supplier, groups reports of the same event, and returns severity and evidence confidence with citations. Missing usable coverage is reported as `UNKNOWN`.
 
-Every LLM-dependent service has a **rule-based fallback** — the platform produces output even with no API keys configured.
+### Recommendation Agents
+
+| Agent | Responsibility |
+|---|---|
+| **Mitigation Planner** | Proposes actions to protect existing orders using supplier metrics, buyer exposure, and reported disruptions. |
+| **Alternative Supplier Agent** | Searches for backup suppliers and records evidence and qualification gaps against the category or part, certifications, and target lead time. |
+| **Recommendation Reviewer** | Checks proposals against the evidence and procurement decision, then returns prioritized actions and candidates with outstanding checks. |
+
+The specialists run in parallel. Buyers approve and carry out the actions.
 
 ### Procurement Gate
-Every analysis produces a hard three-tier decision with full audit trail:
 
 | Decision | Condition |
 |---|---|
-| `BLOCKED` | OFAC match **or** OFAC 50% Rule triggered |
-| `REQUIRES_APPROVAL` | Risk score ≥ **0.65** |
-| `AUTO_APPROVED` | Risk score < 0.65 |
+| `BLOCKED` | OFAC match or OFAC 50% Rule triggered |
+| `REQUIRES_APPROVAL` | Deterministic score ≥ **0.65** or a severe supplier event with corroborating news evidence |
+| `AUTO_APPROVED` | Other screenings after the compliance and manual-review checks |
 
 ### Additional Capabilities
 - **Portfolio Dashboard** — aggregate KPIs, gate breakdown, country risk, category risk across all screened suppliers
@@ -112,7 +106,7 @@ Every analysis produces a hard three-tier decision with full audit trail:
 ```
 supplyshield_final/
 ├── config.py                   # Central config — all thresholds, weights, maps
-├── docker-compose.yml          # 7-service orchestration
+├── docker-compose.yml          # Compose service definitions
 ├── requirements.txt            # Root Python dependencies
 ├── .env.example                # Environment variable template
 │
@@ -130,7 +124,7 @@ supplyshield_final/
 │   │   ├── main.py             # OFAC screening, news, 50% rule
 │   │   └── Dockerfile
 │   ├── riskcalc/               # Risk Calculator (Port 8002)
-│   │   ├── main.py             # 13-factor deterministic scoring
+│   │   ├── main.py             # Adaptive deterministic supplier scoring
 │   │   └── Dockerfile
 │   ├── gate/                   # Procurement Gate (Port 8003)
 │   │   ├── main.py             # Decision logic
@@ -176,7 +170,7 @@ cd supplyshield
 cp .env.example .env
 # Edit .env with your keys (see Environment Variables section)
 
-# Build and start all 7 services
+# Build and start the services
 docker compose up --build
 ```
 
@@ -277,7 +271,7 @@ RECOMMENDER_URL=http://recommender:8005
 ```
 
 **Minimum viable setup** (OFAC screening + risk scoring only, no AI features):
-Only `JWT_SECRET` is strictly required. The platform degrades gracefully — without `GROQ_API_KEY` the Summarizer uses its rule-based fallback and the Recommender returns a structured fallback response. Without `NEWSAPI_KEY` the news risk defaults to `NONE`.
+The deterministic score and rule-based mitigation actions work without an LLM key. Supply article excerpts directly when no `NEWSAPI_KEY` is available. If no usable evidence is available, the news assessment shows `UNKNOWN`.
 
 ---
 
@@ -285,49 +279,18 @@ Only `JWT_SECRET` is strictly required. The platform degrades gracefully — wit
 
 ### Thresholds
 
-| Category | Score Range | Gate Decision |
-|---|---|---|
-| `HIGH` | ≥ 0.65 | `REQUIRES_APPROVAL` |
-| `MEDIUM` | 0.40 – 0.64 | `REQUIRES_APPROVAL` |
-| `LOW` | < 0.40 | `AUTO_APPROVED` |
-| `SANCTIONED` | Any (override ≥ 0.90) | `BLOCKED` |
+| Deterministic category | Score range |
+|---|---|
+| `HIGH` | ≥ 0.65 |
+| `MEDIUM` | ≥ 0.40 and < 0.65 |
+| `LOW` | < 0.40 |
 
-### Default Weight Sets
-
-**Standard (4-factor)**
-```
-geography:     0.38
-news:          0.31
-single_source: 0.16
-lead_time:     0.15
-```
-
-**Onboarded (7-factor)**
-```
-geography:        0.28   news:             0.22
-single_source:    0.11   lead_time:        0.11
-financial_health: 0.11   on_time_delivery: 0.10
-contract_expiry:  0.07
-```
-
-**Expanded (13-factor)**
-```
-geography:             0.14   news:                  0.12
-financial_health:      0.09   audit_pass_rate:       0.09
-single_source:         0.07   cyber_posture:         0.07
-on_time_delivery:      0.07   order_fill_rate:       0.08
-lead_time:             0.06   lead_time_variability: 0.06
-disruption_frequency:  0.06   improvement_index:     0.05
-contract_expiry:       0.04
-```
-
-All weights are defined in [`config.py`](config.py) and can be overridden per-request via the `custom_weights` field in the analysis payload.
+The default relative weights are in [`config.py`](config.py). The `custom_weights` field can override the weights for applicable structured factors. The scoring response shows the effective weights after normalization.
 
 ### Component Score Maps
 
 | Factor | Inputs → Score |
 |---|---|
-| **News Risk** | HIGH→0.80, MEDIUM→0.40, LOW→0.10, NONE→0.00 |
 | **Financial Health** | Poor→0.85, Fair→0.45, Good→0.05 |
 | **Cyber Posture** | Poor→0.85, Fair→0.40, Good→0.05 |
 | **Lead-Time Variability** | High→0.80, Medium→0.40, Low→0.00 |
@@ -357,7 +320,7 @@ All endpoints are proxied through the BFF at `http://localhost:8006`. The fronte
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/analyze` | Full 5-agent pipeline for a single supplier |
+| `POST` | `/analyze` | Assess deterministic and news-based risk and evaluate the Procurement Gate |
 | `POST` | `/batch` | Screen all suppliers in the database |
 | `POST` | `/recommend` | Generate recommendations on demand |
 
@@ -371,7 +334,9 @@ All endpoints are proxied through the BFF at `http://localhost:8006`. The fronte
 }
 ```
 
-**`POST /analyze` — full 13-factor payload:**
+To supply coverage, include a `news_articles` array in the analysis request. Each article contains `title`, `url`, and an excerpt in `description`. It may also include `source` and `published_at`. The response returns `deterministic_risk` and `news_assessment` alongside the gate decision. Each news event includes citations.
+
+**`POST /analyze` — expanded supplier payload:**
 ```json
 {
   "company_name": "Acme Electronics Ltd",
@@ -464,19 +429,9 @@ All endpoints are proxied through the BFF at `http://localhost:8006`. The fronte
 
 ---
 
-## Agent Pipeline Performance
+## Pipeline Timing
 
-| Agent | Typical Latency | Notes |
-|---|---|---|
-| GeoIntelAgent | ~350 ms | + ~8s if OFAC 50% rule triggers Groq |
-| RiskCalcAgent | ~45 ms | Fully deterministic, no network calls |
-| ProcurementGateAgent | ~10 ms | Pure decision logic |
-| SummarizerAgent | ~2,100 ms | Groq LLM call; ~200 ms on rule-based fallback |
-| RecommenderAgent | ~8,500 ms | 4 parallel Serper searches + Groq generation |
-| **Full pipeline (with AI)** | **~11–12 s** | |
-| **Full pipeline (no recommendations)** | **~2.5 s** | |
-
----
+RiskCalc, news analysis, and screening start together. The recommendation specialists also run in parallel. End-to-end latency depends on configured providers and whether the request includes a summary and recommendations.
 
 ## Configuration
 
@@ -490,10 +445,6 @@ MEDIUM_THRESHOLD = 0.40   # score >= this → MEDIUM; below → LOW
 # OFAC screening
 OFAC_SIMILARITY_THRESHOLD = 85   # minimum fuzzy-match score (0–100)
 OFAC_MAX_MATCHES           = 10  # maximum SDN matches returned per query
-
-# News risk
-NEWS_HIGH_MIN_HEADLINES   = 3    # >= N adverse headlines → HIGH news risk
-NEWS_MEDIUM_MIN_HEADLINES = 1    # >= N adverse headlines → MEDIUM news risk
 
 # Trend detection
 TREND_DETERIORATING_DELTA =  0.05   # score rose by >= this → DETERIORATING
@@ -510,10 +461,10 @@ SupplyShield is designed to produce value at every level of API key availability
 
 | APIs configured | Features available |
 |---|---|
-| None | OFAC screening, deterministic 13-factor scoring, procurement gate, rule-based summary |
-| + `NEWSAPI_KEY` | + Live adverse news detection |
-| + `SERPER_API_KEY` | + OFAC 50% Rule shareholding check |
-| + `GROQ_API_KEY` | + AI executive brief, specific named recommendations |
+| None | OFAC list screening, deterministic scoring, supplied news assessment, procurement gate, rule-based summary and mitigation |
+| + `NEWSAPI_KEY` | + Automatic article retrieval |
+| + `SERPER_API_KEY` | + Alternative supplier search |
+| + `GROQ_API_KEY` | + LLM-assisted news and mitigation analysis and an AI executive brief |
 | All | Full platform |
 
 ---
